@@ -1,0 +1,12 @@
+{
+  "name": "tutr-people",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TuTr People: HRMS pilot for TuTr Hyperloop",
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "demo": "HRMS_DEMO=1 node --no-warnings server.js",
+    "test": "node --no-warnings test.js"
+  },
+  "engines": { "node": ">=22.13" }
+}

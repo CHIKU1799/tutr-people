@@ -1,0 +1,51 @@
+# TuTr People
+
+HRMS pilot for TuTr Hyperloop: leave, attendance, employee records, holidays and a people directory, with three kinds of access (team member, team lead, People team).
+
+## Run it
+
+Needs Node 22.13 or newer. There are no packages to install.
+
+```
+npm start        # password sign-in only, for the pilot
+npm run demo     # adds one-click sample accounts on the sign-in page
+npm test         # 77 rule checks against a throwaway database
+```
+
+Open http://localhost:8050.
+
+On first start the app creates 13 sample people and writes their shared temporary password to `data/initial-password.txt`. Everyone must set their own password at first sign-in. The `data/` folder holds the database and is not committed.
+
+## What it does
+
+- Home: clock in at the office or from home, leave left, who is away today, next holidays
+- Leave: ask, approve, reject and cancel, with balances updated in the same transaction as the approval
+- Attendance: monthly calendar per person, today's view for team leads and the People team
+- People: searchable directory, no salaries
+- Holidays: managed by the People team, not counted as leave days
+- Employees: add, edit, deactivate, reactivate, reset passwords
+- Audit log: every change with who and when, append-only
+
+## Rules the server enforces
+
+- You see only your own leave, attendance and salary. Team leads see leave and attendance for their own team, never salaries.
+- Nobody can approve their own leave. A team lead's leave goes to the People team.
+- A request is refused if it is more than the balance, ends before it starts, or overlaps another request.
+- People are never deleted, only marked inactive.
+- The audit log cannot be edited or deleted, even directly in the database.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | 8050 | Port to listen on |
+| `HRMS_DB` | `data/tutr.db` | Database file |
+| `HRMS_WEEKLY_OFF` | `0,6` | Weekly off days, 0 is Sunday |
+| `HRMS_DEMO` | off | Set to `1` for one-click sample sign-in. Never use with real data. |
+
+## Before a real pilot
+
+- Replace the sample people with real staff from the Employees screen.
+- Confirm the leave policy. 12 casual, 10 sick and 18 earned days are placeholders in `server.js`.
+- Add festival holidays. Only fixed-date national holidays are loaded.
+- Host it behind HTTPS. It listens on localhost only.
