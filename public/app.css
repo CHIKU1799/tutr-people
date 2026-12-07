@@ -273,4 +273,17 @@ dialog h2 { margin-bottom: 14px; }
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
 
+/* ---------- announcements, celebrations, access, Google ---------- */
+.ann { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.ann:first-of-type { padding-top: 0; } .ann:last-child { border-bottom: 0; padding-bottom: 0; }
+.ann p { white-space: pre-line; margin: 4px 0 8px; max-width: 68ch; }
+.list li.today { background: var(--orange-tint); margin: 0 -10px; padding-left: 10px; padding-right: 10px; border-left: 4px solid var(--orange); }
+label.check { display: flex; align-items: center; gap: 8px; color: var(--ink); font-size: 15px; margin: 0; cursor: pointer; }
+label.check input { width: 18px; height: 18px; accent-color: var(--green); flex: none; padding: 0; }
+a.btn { text-decoration: none; color: var(--ink); display: inline-block; }
+.gbtn { min-height: 44px; }
+.or { color: var(--muted); font-size: 14px; margin: 14px 0; display: flex; align-items: center; gap: 12px; max-width: 360px; }
+.or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.gnote { margin-bottom: 16px; max-width: 360px; }
+
 [hidden] { display: none !important; }

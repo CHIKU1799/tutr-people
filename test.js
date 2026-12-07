@@ -4,7 +4,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const PORT = 8059;
+const PORT = 8059, JWKS_PORT = 8058;
+const http = require('node:http');
+const crypto = require('node:crypto');
+// A stand-in for Google's key server, so the token checks can be tested offline.
+const CLIENT_ID = 'test-client.apps.googleusercontent.com';
+const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwksServer = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' }] }));
+}).listen(JWKS_PORT, '127.0.0.1');
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+function googleToken(claims, key = privateKey) {
+  const head = b64({ alg: 'RS256', kid: 'k1', typ: 'JWT' });
+  const body = b64({ iss: 'https://accounts.google.com', aud: CLIENT_ID, exp: Math.floor(Date.now() / 1000) + 600, email_verified: true, ...claims });
+  return `${head}.${body}.${crypto.sign('RSA-SHA256', Buffer.from(head + '.' + body), key).toString('base64url')}`;
+}
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaveri-hrms-test-'));
 const BASE = `http://127.0.0.1:${PORT}/api`;
 let pass = 0, fail = 0;
@@ -168,6 +183,67 @@ async function main() {
   ok(r.status === 400, 'leave on a holiday only has no working days', r.data);
   ok((await hr('/holidays/' + mon, 'DELETE')).status === 200, 'HR removes a holiday');
 
+
+  // Own details and birthdays.
+  r = await arun('/me/profile', 'PATCH', { phone: '90000 00004', date_of_birth: '1994-' + iso(new Date()).slice(5), emergency_name: 'Prakash R', emergency_phone: '90000 11111',
+    blood_group: 'O+', show_birthday: true, salary: 999999, role: 'hr' });
+  ok(r.status === 200 && r.data.emergency_name === 'Prakash R' && r.data.blood_group === 'O+', 'employee updates own details', r.data);
+  ok(r.data.salary !== 999999 && r.data.role === 'employee', 'own-details form cannot change salary or access');
+  ok((await arun('/me/profile', 'PATCH', { date_of_birth: '2999-01-01' })).status === 400, 'future date of birth refused');
+  ok((await arun('/me/profile', 'PATCH', { blood_group: 'ZZ' })).status === 400, 'unknown blood group refused');
+  r = await divya('/home');
+  const bday = r.data.celebrations.find((c) => c.name === 'Arun Prakash' && c.kind === 'birthday');
+  ok(bday && bday.days === 0, "colleagues see today's birthday", r.data.celebrations);
+  ok(JSON.stringify(r.data.celebrations).indexOf('1994') === -1, 'year of birth is never shared');
+  await arun('/me/profile', 'PATCH', { date_of_birth: '1994-' + iso(new Date()).slice(5), show_birthday: false });
+  r = await divya('/home');
+  ok(!r.data.celebrations.some((c) => c.name === 'Arun Prakash' && c.kind === 'birthday'), 'birthday can be hidden');
+  r = await lakshmi('/team');
+  ok(r.data.every((e) => !('date_of_birth' in e) && !('address' in e)), 'team lead does not see personal details');
+
+  // Announcements.
+  ok((await arun('/announcements', 'POST', { title: 'x', body: 'y' })).status === 403, 'employee cannot post announcements');
+  r = await hr('/announcements', 'POST', { title: 'Town hall on Friday', body: 'At 4 pm in the main bay.' });
+  ok(r.status === 200, 'People team posts an announcement');
+  ok((await arun('/home')).data.announcements[0].title === 'Town hall on Friday', 'everyone sees the announcement');
+  ok((await hr('/announcements/' + r.data.id, 'DELETE')).status === 200, 'People team removes an announcement');
+
+  // Access: only an admin decides what people can do.
+  ok((await arun('/access')).status === 403, 'employee cannot open access');
+  ok((await lakshmi('/access/4', 'POST', { role: 'hr' })).status === 403, 'team lead cannot change access');
+  ok((await hr('/access/12', 'POST', { role: 'hr' })).status === 200, 'admin gives People team access');
+  const vikram = await as(12);
+  ok((await vikram('/employees')).status === 200, 'new People team member can open employee records');
+  ok((await vikram('/access')).status === 403, 'People team without admin cannot open access');
+  r = await vikram('/employees');
+  const sneha = r.data.find((e) => e.id === 11);
+  ok((await vikram('/employees/11', 'PATCH', { ...sneha, role: 'hr' })).status === 403, 'People team without admin cannot change access through records');
+  ok((await vikram('/employees/11', 'PATCH', { ...sneha, designation: 'Senior Mechanical Design Engineer' })).status === 200, 'but can still edit records');
+  ok((await vikram('/employees', 'POST', { name: 'New Lead', email: 'new.lead@tutr.example', role: 'manager', department_id: 2, salary: 1, date_joined: '2026-01-05' })).status === 403, 'and cannot create someone with elevated access');
+  ok((await hr('/access/1', 'POST', { is_admin: false })).status === 400, 'the last admin cannot be removed');
+  ok((await hr('/access/12', 'POST', { is_admin: true })).status === 200, 'admin makes a second admin');
+  ok((await hr('/access/1', 'POST', { is_admin: false })).status === 200, 'then the first can step down');
+  ok((await hr('/access')).status === 403, 'and loses the access page');
+  ok((await vikram('/access/1', 'POST', { is_admin: true })).status === 200, 'second admin restores it');
+
+  // Exports.
+  ok((await arun('/export/leave.csv')).status === 403, 'employee cannot download exports');
+  r = await fetch(`http://127.0.0.1:${PORT}/api/export/leave.csv`);
+  ok(r.status === 401, 'exports need a sign-in');
+
+  // Google sign-in, checked against the stand-in key server.
+  const g = client();
+  ok((await g('/google-login', 'POST', { credential: googleToken({ email: 'karthik.rajan@tutr.example' }) })).status === 200, 'Google sign-in with a known work email');
+  r = await g('/me');
+  ok(r.data.user.name === 'Karthik Rajan' && r.data.must_change === false, 'Google session opens without a temporary password step', r.data);
+  ok((await client()('/google-login', 'POST', { credential: googleToken({ email: 'stranger@gmail.com' }) })).status === 403, 'unknown Google account refused');
+  ok((await client()('/google-login', 'POST', { credential: googleToken({ email: 'karthik.rajan@tutr.example', aud: 'someone-else' }) })).status === 401, 'token for another app refused');
+  ok((await client()('/google-login', 'POST', { credential: googleToken({ email: 'karthik.rajan@tutr.example', exp: 1 }) })).status === 401, 'expired token refused');
+  ok((await client()('/google-login', 'POST', { credential: googleToken({ email: 'karthik.rajan@tutr.example', email_verified: false }) })).status === 403, 'unverified email refused');
+  const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  ok((await client()('/google-login', 'POST', { credential: googleToken({ email: 'karthik.rajan@tutr.example' }, other) })).status === 401, 'forged signature refused');
+  ok((await client()('/google-login', 'POST', { credential: googleToken({ email: 'senthil.kumar@tutr.example' }) })).status === 403, 'inactive person cannot use Google sign-in');
+
   r = await hr('/audit');
   const acts = new Set(r.data.map((a) => a.action));
   ok(['employee.add', 'employee.deactivate', 'leave.apply', 'leave.approve', 'leave.reject', 'leave.cancel'].every((a) => acts.has(a)), 'audit log has every action type', [...acts]);
@@ -184,11 +260,11 @@ async function main() {
 }
 
 const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-  env: { ...process.env, PORT: String(PORT), HRMS_DB: path.join(dir, 'hrms.db'), HRMS_DEMO: '1' }, stdio: ['ignore', 'pipe', 'inherit'],
+  env: { ...process.env, PORT: String(PORT), HRMS_DB: path.join(dir, 'hrms.db'), HRMS_DEMO: '1', HRMS_GOOGLE_CLIENT_ID: CLIENT_ID, HRMS_GOOGLE_JWKS_URL: `http://127.0.0.1:${JWKS_PORT}/certs` }, stdio: ['ignore', 'pipe', 'inherit'],
 });
 child.stdout.once('data', async () => {
   try { await main(); } catch (e) { fail++; console.error(e); }
-  child.kill();
+  child.kill(); jwksServer.close();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

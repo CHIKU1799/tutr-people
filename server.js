@@ -15,6 +15,11 @@ const WEEKLY_OFF = (process.env.HRMS_WEEKLY_OFF || '0,6').split(',').map(Number)
 const DEMO = process.env.HRMS_DEMO === '1';
 const SESSION_HOURS = 12;
 const MIN_PASSWORD = 10;
+// Google sign-in is offered only when a client ID is set. See README.
+const GOOGLE_CLIENT_ID = process.env.HRMS_GOOGLE_CLIENT_ID || '';
+const GOOGLE_DOMAIN = (process.env.HRMS_GOOGLE_DOMAIN || '').toLowerCase();
+const GOOGLE_JWKS_URL = process.env.HRMS_GOOGLE_JWKS_URL || 'https://www.googleapis.com/oauth2/v3/certs';
+const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 const ENTITLEMENT = { casual: 12, sick: 10, earned: 18 };
 const TYPES = Object.keys(ENTITLEMENT);
 const ROLES = ['employee', 'manager', 'hr'];
@@ -101,6 +106,19 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
 CREATE TRIGGER IF NOT EXISTS employee_no_delete BEFORE DELETE ON employee
   BEGIN SELECT RAISE(ABORT, 'employees are never deleted, only marked inactive'); END;
 `);
+
+// ---------- migrations: add what an older database lacks ----------
+const PROFILE_FIELDS = ['date_of_birth', 'personal_email', 'address', 'emergency_name', 'emergency_phone', 'blood_group'];
+{
+  const have = new Set(db.prepare('PRAGMA table_info(employee)').all().map((c) => c.name));
+  for (const c of PROFILE_FIELDS) if (!have.has(c)) db.exec(`ALTER TABLE employee ADD COLUMN ${c} TEXT`);
+  if (!have.has('show_birthday')) db.exec('ALTER TABLE employee ADD COLUMN show_birthday INTEGER NOT NULL DEFAULT 1');
+  if (!have.has('is_admin')) db.exec('ALTER TABLE employee ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0');
+  db.exec(`CREATE TABLE IF NOT EXISTS announcement (
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+    created_by INTEGER NOT NULL REFERENCES employee(id), created_at TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0)`);
+}
 
 // ---------- helpers ----------
 class HttpError extends Error {
@@ -204,7 +222,10 @@ function empView(e, withSalary) {
     designation: e.designation, role: e.role, manager_id: e.manager_id,
     manager: m ? m.name : null, date_joined: e.date_joined, active: !!e.active, date_left: e.date_left,
   };
-  if (withSalary) v.salary = e.salary;
+  if (withSalary) {
+    v.salary = e.salary; v.is_admin = !!e.is_admin; v.show_birthday = !!e.show_birthday;
+    for (const f of PROFILE_FIELDS) v[f] = e[f] || '';
+  }
   return v;
 }
 function approverLabel(emp) {
@@ -321,15 +342,32 @@ function seed() {
   }
 }
 seed();
+(function afterSeed() {
+  if (!q('SELECT 1 FROM employee WHERE is_admin = 1 AND active = 1').get()) {
+    const h = q(`SELECT id FROM employee WHERE active = 1 ORDER BY CASE role WHEN 'hr' THEN 0 ELSE 1 END, id LIMIT 1`).get();
+    if (h) q('UPDATE employee SET is_admin = 1 WHERE id = ?').run(h.id);
+  }
+  const t = today(), soon = { 5: 2, 8: 5, 11: 0 };
+  for (const { id } of q(`SELECT id FROM employee WHERE date_of_birth IS NULL AND email LIKE '%@tutr.example'`).all()) {
+    const md = id in soon ? addDays(t, soon[id]).slice(5) : `${pad((id * 37) % 12 + 1)}-${pad((id * 17) % 27 + 1)}`;
+    const dob = `${1986 + (id * 3) % 12}-${md}`;
+    if (parseDate(dob)) q('UPDATE employee SET date_of_birth = ? WHERE id = ?').run(dob, id);
+  }
+  const first = q(`SELECT id FROM employee WHERE email LIKE '%@tutr.example' AND role = 'hr' ORDER BY id LIMIT 1`).get();
+  if (first && !q('SELECT 1 FROM announcement').get()) {
+    q('INSERT INTO announcement (title, body, created_by, created_at) VALUES (?,?,?,?)').run('Welcome to TuTr People',
+      'Leave, attendance and your own details now live here. Start by checking your profile and adding your emergency contact.', first.id, nowIso());
+  }
+})();
 
 // ---------- sessions ----------
 // Email and password sign-in. The session lives on the server and the browser
 // only holds an HttpOnly cookie, so nobody can claim to be someone else.
-const sessions = new Map(); // sid -> { id, demo, exp }
+const sessions = new Map(); // sid -> { id, kind: 'password' | 'google' | 'demo', exp }
 const SID_RE = /(?:^|;\s*)sid=([a-f0-9]{48})/;
-function startSession(res, empId, demo) {
+function startSession(res, empId, kind) {
   const sid = crypto.randomBytes(24).toString('hex');
-  sessions.set(sid, { id: empId, demo, exp: Date.now() + SESSION_HOURS * 3600e3 });
+  sessions.set(sid, { id: empId, kind, exp: Date.now() + SESSION_HOURS * 3600e3 });
   res.setHeader('Set-Cookie', `sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_HOURS * 3600}`);
 }
 function currentSession(req) {
@@ -339,7 +377,7 @@ function currentSession(req) {
   if (s.exp < Date.now()) { sessions.delete(m[1]); return null; }
   const e = getEmp(s.id);
   if (!e || !e.active) { sessions.delete(m[1]); return null; }
-  return { user: e, demo: s.demo };
+  return { user: e, kind: s.kind, demo: s.kind === 'demo' };
 }
 function endSessionsFor(empId) { for (const [k, s] of sessions) if (s.id === empId) sessions.delete(k); }
 const loginFails = new Map(); // email -> { n, until }
@@ -376,7 +414,7 @@ const route = (method, re, roles, handler) => routes.push({ method, re, roles, h
 const ANY = null;
 
 route('GET', /^\/api\/users$/, 'public', () => ({
-  demo: DEMO,
+  demo: DEMO, google_client_id: GOOGLE_CLIENT_ID,
   users: !DEMO ? [] : q(`SELECT id, name, role, designation, department_id FROM employee WHERE active = 1 ORDER BY
      CASE role WHEN 'hr' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END, department_id, name`).all()
     .map((u) => ({ id: u.id, name: u.name, role: u.role, designation: u.designation, department: deptName(u.department_id) })),
@@ -393,7 +431,7 @@ route('POST', /^\/api\/login$/, 'public', ({ body, res }) => {
     throw new HttpError(401, 'That email and password do not match.');
   }
   loginFails.delete(email);
-  startSession(res, e.id, false);
+  startSession(res, e.id, 'password');
   return { ok: true };
 });
 
@@ -401,7 +439,7 @@ route('POST', /^\/api\/demo-login$/, 'public', ({ body, res }) => {
   if (!DEMO) throw forbidden('Demo sign-in is turned off.');
   const e = getEmp(Number(body.employee_id));
   if (!e || !e.active) throw forbidden('This person cannot sign in.');
-  startSession(res, e.id, true);
+  startSession(res, e.id, 'demo');
   return { ok: true };
 });
 
@@ -427,7 +465,8 @@ route('GET', /^\/api\/me$/, ANY, ({ user, session }) => {
   const y = Number(today().slice(0, 4));
   return {
     user: empView(user, true), approver: approverLabel(user), today: today(),
-    demo: session.demo, must_change: !session.demo && !!user.must_change, min_password: MIN_PASSWORD,
+    demo: session.demo, signed_in_with: session.kind, is_admin: !!user.is_admin,
+    must_change: session.kind === 'password' && !!user.must_change, min_password: MIN_PASSWORD, blood_groups: BLOOD_GROUPS,
     entitlement: ENTITLEMENT, weekly_off: WEEKLY_OFF,
     balances: { [y]: balancesFor(user.id, y), [y + 1]: balancesFor(user.id, y + 1) },
   };
@@ -556,6 +595,7 @@ route('GET', /^\/api\/employees$/, ['hr'], () => {
 
 route('POST', /^\/api\/employees$/, ['hr'], ({ user, body }) => tx(() => {
   const v = validateEmployee(body, null);
+  if (v.role !== 'employee' && !user.is_admin) throw forbidden('Only an admin can give team lead or People team access.');
   if (q('SELECT 1 FROM employee WHERE email = ?').get(v.email)) throw new HttpError(409, 'That email is already in use.');
   const next = q('SELECT COALESCE(MAX(id),0) + 1 AS n FROM employee').get().n;
   const temp = tempPassword();
@@ -573,7 +613,8 @@ route('PATCH', /^\/api\/employees\/(\d+)$/, ['hr'], ({ user, params, body }) => 
   const e = getEmp(Number(params[0]));
   if (!e) throw new HttpError(404, 'No such employee.');
   const v = validateEmployee(body, e.id);
-  if (e.id === user.id && v.role !== 'hr') throw bad('You cannot remove your own HR administrator role.');
+  if (v.role !== e.role && !user.is_admin) throw forbidden('Only an admin can change what a person can do here.');
+  if (e.id === user.id && v.role !== 'hr') throw bad('You cannot remove your own People team access.');
   if (q('SELECT 1 FROM employee WHERE email = ? AND id <> ?').get(v.email, e.id)) throw new HttpError(409, 'That email is already in use.');
   const before = {}, after = {};
   for (const k of Object.keys(v)) if (v[k] !== e[k]) { before[k] = e[k]; after[k] = v[k]; }
@@ -662,6 +703,7 @@ route('GET', /^\/api\/home$/, ANY, ({ user }) => {
     away, to_decide: toDecide,
     my_pending: q(`SELECT COUNT(*) AS n FROM leave_request WHERE employee_id = ? AND status = 'pending'`).get(user.id).n,
     holidays: q('SELECT date, name FROM holiday WHERE date >= ? ORDER BY date LIMIT 4').all(t),
+    announcements: latestAnnouncements(3), celebrations: celebrations(),
   };
 });
 
@@ -758,6 +800,164 @@ route('DELETE', /^\/api\/holidays\/(\d{4}-\d{2}-\d{2})$/, ['hr'], ({ user, param
   return { ok: true };
 }));
 
+// ---------- Google sign-in ----------
+let jwks = { at: 0, keys: [] };
+async function googleKeys(force) {
+  if (!force && jwks.keys.length && Date.now() - jwks.at < 3600e3) return jwks.keys;
+  const r = await fetch(GOOGLE_JWKS_URL).catch(() => null);
+  if (!r || !r.ok) throw new HttpError(502, 'Could not reach Google to check the sign-in. Try again.');
+  jwks = { at: Date.now(), keys: (await r.json()).keys || [] };
+  return jwks.keys;
+}
+// Checks the signature, who the token was issued for, and that it is still valid.
+async function verifyGoogleToken(token) {
+  const no = () => new HttpError(401, 'Google sign-in could not be verified.');
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) throw no();
+  let header, p;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());
+    p = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+  } catch { throw no(); }
+  if (header.alg !== 'RS256') throw no();
+  let jwk = (await googleKeys()).find((k) => k.kid === header.kid);
+  if (!jwk) jwk = (await googleKeys(true)).find((k) => k.kid === header.kid);
+  if (!jwk) throw no();
+  const good = crypto.verify('RSA-SHA256', Buffer.from(parts[0] + '.' + parts[1]),
+    crypto.createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(parts[2], 'base64url'));
+  if (!good) throw no();
+  if (p.aud !== GOOGLE_CLIENT_ID) throw no();
+  if (p.iss !== 'https://accounts.google.com' && p.iss !== 'accounts.google.com') throw no();
+  if (!(Number(p.exp) * 1000 > Date.now())) throw no();
+  if (p.email_verified !== true && p.email_verified !== 'true') throw forbidden('That Google account has no verified email.');
+  if (GOOGLE_DOMAIN && String(p.hd || '').toLowerCase() !== GOOGLE_DOMAIN) throw forbidden(`Sign in with your ${GOOGLE_DOMAIN} Google account.`);
+  return p;
+}
+route('POST', /^\/api\/google-login$/, 'public', async ({ body, res }) => {
+  if (!GOOGLE_CLIENT_ID) throw forbidden('Google sign-in is not set up yet.');
+  const p = await verifyGoogleToken(body.credential);
+  const e = q('SELECT * FROM employee WHERE email = ?').get(String(p.email || '').toLowerCase());
+  if (!e || !e.active) throw forbidden(`There is no TuTr People account for ${p.email}. Ask the People team to add you with this email.`);
+  startSession(res, e.id, 'google');
+  return { ok: true };
+});
+
+// ---------- your own details ----------
+route('PATCH', /^\/api\/me\/profile$/, ANY, ({ user, body }) => tx(() => {
+  const str = (k, max) => String(body[k] ?? '').trim().slice(0, max);
+  const v = {
+    phone: str('phone', 20), personal_email: str('personal_email', 120).toLowerCase(), date_of_birth: str('date_of_birth', 10),
+    address: str('address', 200), emergency_name: str('emergency_name', 80), emergency_phone: str('emergency_phone', 20),
+    blood_group: str('blood_group', 3), show_birthday: body.show_birthday ? 1 : 0,
+  };
+  if (v.personal_email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.personal_email)) throw bad('Personal email does not look right.');
+  if (v.date_of_birth && (!parseDate(v.date_of_birth) || v.date_of_birth >= today() || v.date_of_birth < '1930-01-01')) throw bad('Date of birth does not look right.');
+  if (v.blood_group && !BLOOD_GROUPS.includes(v.blood_group)) throw bad('Choose a blood group from the list.');
+  const before = {}, after = {};
+  for (const k of Object.keys(v)) {
+    const old = k === 'show_birthday' ? user[k] : (user[k] || '');
+    if (v[k] !== old) { before[k] = old; after[k] = v[k]; }
+  }
+  if (Object.keys(after).length) {
+    q(`UPDATE employee SET phone = ?, personal_email = ?, date_of_birth = ?, address = ?, emergency_name = ?,
+         emergency_phone = ?, blood_group = ?, show_birthday = ? WHERE id = ?`)
+      .run(v.phone, v.personal_email || null, v.date_of_birth || null, v.address || null, v.emergency_name || null,
+        v.emergency_phone || null, v.blood_group || null, v.show_birthday, user.id);
+    audit(user, 'profile.update', 'employee', user.id, before, after);
+  }
+  return empView(getEmp(user.id), true);
+}));
+
+// Birthdays and work anniversaries in the next 30 days. Day and month only, never the year of birth.
+const daysApart = (a, b) => Math.round((parseDate(b) - parseDate(a)) / 86400000);
+function nextOccurrence(dateStr, t) {
+  const md = dateStr.slice(5);
+  for (const y of [Number(t.slice(0, 4)), Number(t.slice(0, 4)) + 1]) {
+    const d = parseDate(`${y}-${md}`) ? `${y}-${md}` : `${y}-02-28`;
+    if (d >= t) return d;
+  }
+}
+function celebrations() {
+  const t = today(), out = [];
+  for (const e of q('SELECT * FROM employee WHERE active = 1').all()) {
+    if (e.date_of_birth && e.show_birthday) {
+      const d = nextOccurrence(e.date_of_birth, t), n = daysApart(t, d);
+      if (n <= 30) out.push({ kind: 'birthday', name: e.name, designation: e.designation, date: d, days: n });
+    }
+    const a = nextOccurrence(e.date_joined, t), years = Number(a.slice(0, 4)) - Number(e.date_joined.slice(0, 4));
+    if (years >= 1 && daysApart(t, a) <= 30) out.push({ kind: 'anniversary', name: e.name, designation: e.designation, date: a, days: daysApart(t, a), years });
+  }
+  return out.sort((x, y) => x.days - y.days || x.name.localeCompare(y.name));
+}
+const announcementView = (a) => ({ id: a.id, title: a.title, body: a.body, created_at: a.created_at, by: (getEmp(a.created_by) || {}).name || '' });
+const latestAnnouncements = (n) => q('SELECT * FROM announcement WHERE archived = 0 ORDER BY id DESC LIMIT ?').all(n).map(announcementView);
+
+route('GET', /^\/api\/announcements$/, ANY, () => latestAnnouncements(30));
+route('POST', /^\/api\/announcements$/, ['hr'], ({ user, body }) => tx(() => {
+  const title = String(body.title || '').trim().slice(0, 100), text = String(body.body || '').trim().slice(0, 1500);
+  if (!title || !text) throw bad('An announcement needs a title and a message.');
+  const r = q('INSERT INTO announcement (title, body, created_by, created_at) VALUES (?,?,?,?)').run(title, text, user.id, nowIso());
+  const id = Number(r.lastInsertRowid);
+  audit(user, 'announcement.post', 'announcement', id, null, { title });
+  return announcementView(q('SELECT * FROM announcement WHERE id = ?').get(id));
+}));
+route('DELETE', /^\/api\/announcements\/(\d+)$/, ['hr'], ({ user, params }) => tx(() => {
+  const a = q('SELECT * FROM announcement WHERE id = ? AND archived = 0').get(Number(params[0]));
+  if (!a) throw new HttpError(404, 'No such announcement.');
+  q('UPDATE announcement SET archived = 1 WHERE id = ?').run(a.id);
+  audit(user, 'announcement.remove', 'announcement', a.id, { title: a.title }, null);
+  return { ok: true };
+}));
+
+// ---------- access: only an admin decides what each person can do ----------
+const requireAdmin = (user) => { if (!user.is_admin) throw forbidden('Only an admin can manage access.'); };
+route('GET', /^\/api\/access$/, ANY, ({ user }) => {
+  requireAdmin(user);
+  return q('SELECT * FROM employee WHERE active = 1 ORDER BY department_id, name').all().map((e) => ({
+    id: e.id, name: e.name, designation: e.designation, department: deptName(e.department_id), role: e.role, is_admin: !!e.is_admin }));
+});
+route('POST', /^\/api\/access\/(\d+)$/, ANY, ({ user, params, body }) => tx(() => {
+  requireAdmin(user);
+  const e = getEmp(Number(params[0]));
+  if (!e || !e.active) throw new HttpError(404, 'No such active employee.');
+  const role = body.role == null ? e.role : body.role;
+  if (!ROLES.includes(role)) throw bad('Choose team member, team lead or People team.');
+  const isAdmin = body.is_admin == null ? e.is_admin : (body.is_admin ? 1 : 0);
+  if (e.is_admin && !isAdmin && q('SELECT COUNT(*) AS n FROM employee WHERE is_admin = 1 AND active = 1').get().n <= 1) {
+    throw bad('There must always be an admin. Make someone else an admin first.');
+  }
+  if (role === e.role && isAdmin === e.is_admin) return { ok: true };
+  q('UPDATE employee SET role = ?, is_admin = ? WHERE id = ?').run(role, isAdmin, e.id);
+  audit(user, 'access.change', 'employee', e.id, { role: e.role, admin: !!e.is_admin }, { role, admin: !!isAdmin });
+  return { ok: true };
+}));
+
+// ---------- exports for payroll (People team) ----------
+const csvCell = (v) => { let x = String(v ?? ''); if (/^[=+\-@]/.test(x)) x = "'" + x; return /[",\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; };
+const csv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+const hhmm = (iso) => { if (!iso) return ''; const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+route('GET', /^\/api\/export\/leave\.csv$/, ['hr'], ({ user, url }) => {
+  const y = /^\d{4}$/.test(url.searchParams.get('year') || '') ? url.searchParams.get('year') : today().slice(0, 4);
+  const rows = q(`SELECT r.*, e.emp_code, e.name, e.department_id FROM leave_request r JOIN employee e ON e.id = r.employee_id
+                  WHERE substr(r.start_date,1,4) = ? ORDER BY r.start_date, e.name`).all(y);
+  audit(user, 'export.leave', 'leave_request', null, null, { year: y, rows: rows.length });
+  return { __raw: true, type: 'text/csv; charset=utf-8', filename: `tutr-leave-${y}.csv`, body: csv([
+    ['Employee code', 'Name', 'Team', 'Leave type', 'From', 'To', 'Working days', 'Status', 'Asked on', 'Decided by', 'Decided on'],
+    ...rows.map((r) => [r.emp_code, r.name, deptName(r.department_id), r.type, r.start_date, r.end_date, r.days, r.status,
+      r.applied_at.slice(0, 10), r.decided_by ? getEmp(r.decided_by).name : '', (r.decided_at || '').slice(0, 10)])]) };
+});
+route('GET', /^\/api\/export\/attendance\.csv$/, ['hr'], ({ user, url }) => {
+  const m0 = url.searchParams.get('month') || '';
+  const m = /^\d{4}-\d{2}$/.test(m0) && parseDate(m0 + '-01') ? m0 : today().slice(0, 7);
+  const rows = q(`SELECT a.*, e.emp_code, e.name, e.department_id FROM attendance a JOIN employee e ON e.id = a.employee_id
+                  WHERE substr(a.date,1,7) = ? ORDER BY a.date, e.name`).all(m);
+  audit(user, 'export.attendance', 'attendance', null, null, { month: m, rows: rows.length });
+  return { __raw: true, type: 'text/csv; charset=utf-8', filename: `tutr-attendance-${m}.csv`, body: csv([
+    ['Employee code', 'Name', 'Team', 'Date', 'Clock in', 'Clock out', 'Hours', 'Worked from'],
+    ...rows.map((a) => [a.emp_code, a.name, deptName(a.department_id), a.date, hhmm(a.clock_in), hhmm(a.clock_out),
+      a.clock_out ? hoursBetween(a.clock_in, a.clock_out) : '', a.mode === 'wfh' ? 'Home' : 'Office'])]) };
+});
+
 // ---------- server ----------
 const PUBLIC = path.join(__dirname, 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -768,6 +968,9 @@ function send(res, status, obj) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(s);
 }
+const G = GOOGLE_CLIENT_ID ? ' https://accounts.google.com/gsi/' : '';
+const CSP = `default-src 'self'; style-src 'self' 'unsafe-inline'${G}; script-src 'self'${G}; connect-src 'self'${G}; frame-src${G || " 'none'"}; ` +
+  "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'";
 function sendStatic(req, res, pathname) {
   if (req.method !== 'GET') throw new HttpError(405, 'Method not allowed.');
   let file = path.normalize(path.join(PUBLIC, pathname === '/' ? 'index.html' : pathname));
@@ -775,8 +978,8 @@ function sendStatic(req, res, pathname) {
   const ext = path.extname(file);
   res.writeHead(200, {
     'Content-Type': MIME[ext], 'Cache-Control': ext === '.woff2' ? 'public, max-age=604800' : 'no-store',
-    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin',
-    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'",
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Cross-Origin-Opener-Policy': 'same-origin-allow-popups', 'Content-Security-Policy': CSP,
   });
   res.end(fs.readFileSync(file));
 }
@@ -811,11 +1014,15 @@ const server = http.createServer(async (req, res) => {
       session = currentSession(req);
       if (!session) throw new HttpError(401, 'Please sign in.');
       if (Array.isArray(r.roles) && !r.roles.includes(session.user.role)) throw forbidden('Your role cannot do this.');
-      if (session.user.must_change && !session.demo && !OPEN_WHILE_PASSWORD_PENDING.has(url.pathname)) {
+      if (session.user.must_change && session.kind === 'password' && !OPEN_WHILE_PASSWORD_PENDING.has(url.pathname)) {
         throw forbidden('Set your own password before you continue.');
       }
     }
-    const out = r.handler({ req, res, url, session, user: session && session.user, body, params: r.re.exec(url.pathname).slice(1) });
+    const out = await r.handler({ req, res, url, session, user: session && session.user, body, params: r.re.exec(url.pathname).slice(1) });
+    if (out && out.__raw) {
+      res.writeHead(200, { 'Content-Type': out.type, 'Content-Disposition': `attachment; filename="${out.filename}"`, 'Cache-Control': 'no-store' });
+      return res.end(out.body);
+    }
     send(res, 200, out);
   } catch (e) {
     if (e instanceof HttpError) return send(res, e.status, { error: e.message });
@@ -825,5 +1032,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`TuTr People running at http://localhost:${PORT}${DEMO ? ' (demo sign-in on)' : ''}`);
+  console.log(`TuTr People running at http://localhost:${PORT}${DEMO ? ' (demo sign-in on)' : ''}${GOOGLE_CLIENT_ID ? ' (Google sign-in on)' : ''}`);
 });

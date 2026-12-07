@@ -23,6 +23,7 @@ const ICON = {
   employees: 'M3 5h18v14H3zM7 10h4M7 14h6M16 9v6',
   audit: 'M5 6h14M5 12h14M5 18h9',
   policy: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h6',
+  access: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4',
 };
 const icon = (k) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[k]}"/></svg>`;
 
@@ -54,6 +55,7 @@ function tabsFor(u) {
   if (u.role === 'manager') t.push(['team', 'My team']);
   t.push(['people', 'People'], ['holidays', 'Holidays']);
   if (u.role === 'hr') t.push(['employees', 'Employees'], ['audit', 'Audit log']);
+  if (S.me.is_admin) t.push(['access', 'Access']);
   t.push(['policy', 'Leave policy']);
   return t;
 }
@@ -107,6 +109,8 @@ async function renderSignin() {
     <div class="signin-panel">
       <img class="signin-logo" src="/logo.png" alt="TuTr" width="150" height="60">
       <h1>Leave, attendance and records for the TuTr team</h1>
+      ${info.google_client_id ? '<div id="gbtn" class="gbtn"></div><p class="or">or use your password</p>'
+        : info.demo ? '<p class="sub gnote">Sign in with Google appears here once a Google client ID is set. See the README.</p>' : ''}
       <form id="loginForm">
         <div><label for="li_e">Work email</label><input id="li_e" name="email" type="email" autocomplete="username" required></div>
         <div><label for="li_p">Password</label><input id="li_p" name="password" type="password" autocomplete="current-password" required></div>
@@ -115,6 +119,17 @@ async function renderSignin() {
       <p class="sub" style="margin-top:16px">Forgot your password? Ask the People team to reset it.</p>
       ${demo}
     </div></div>`;
+  if (info.google_client_id) {
+    const g = document.createElement('script');
+    g.src = 'https://accounts.google.com/gsi/client'; g.async = true;
+    g.onload = () => {
+      google.accounts.id.initialize({ client_id: info.google_client_id, callback: guard(async (resp) => {
+        await api('/google-login', 'POST', { credential: resp.credential }); S.tab = 'home'; S.launch = true; boot();
+      }) });
+      const el = $('#gbtn'); if (el) google.accounts.id.renderButton(el, { theme: 'outline', size: 'large', text: 'signin_with', shape: 'rectangular', width: 320 });
+    };
+    document.head.appendChild(g);
+  }
   // Speed lines stacked along a forward lean, like the mark in the TuTr logo.
   const box = $('#streaks'), n = 26, w = [34, 20, 44, 26, 52, 18, 38, 28, 46, 22];
   let html = '';
@@ -232,6 +247,18 @@ const VIEWS = {
       <div class="panel"><div class="panel-head"><h2>Next holidays</h2><button class="btn small quiet" data-tab="holidays">See all</button></div>
         ${h.holidays.length ? `<ul class="list">${h.holidays.map((x) => `<li><b>${esc(x.name)}</b><span class="when">${fmtDay(x.date)}</span></li>`).join('')}</ul>`
           : '<p class="empty">No holidays are listed yet.</p>'}</div>
+    </div>
+    <div class="cols two">
+      <div class="panel"><div class="panel-head"><h2>Announcements</h2>${me.user.role === 'hr' ? '<button class="btn small" data-act="ann-new">Post announcement</button>' : ''}</div>
+        ${h.announcements.length ? h.announcements.map((a) => `<article class="ann"><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p>
+          <div class="row spread sub"><span>${esc(a.by)}, ${fmtT(a.created_at)}</span>
+          ${me.user.role === 'hr' ? `<button class="btn small quiet" data-act="ann-del" data-id="${a.id}" data-name="${esc(a.title)}">Remove</button>` : ''}</div></article>`).join('')
+          : '<p class="empty">No announcements right now.</p>'}</div>
+      <div class="panel"><h2>Birthdays and work anniversaries</h2>
+        ${h.celebrations.length ? `<ul class="list">${h.celebrations.map((c) => `<li class="${c.days === 0 ? 'today' : ''}"><span><b>${esc(c.name)}</b><br>
+          <span class="sub">${c.kind === 'birthday' ? 'Birthday' : `${c.years} year${c.years > 1 ? 's' : ''} at TuTr`}</span></span>
+          <span class="when">${c.days === 0 ? '<b>Today</b>' : c.days === 1 ? 'Tomorrow' : fmtDay(c.date)}</span></li>`).join('')}</ul>`
+          : '<p class="empty">No birthdays or work anniversaries in the next 30 days.</p>'}</div>
     </div>`;
   },
 
@@ -272,7 +299,8 @@ const VIEWS = {
         <div><b>${s.avg_hours == null ? '0' : s.avg_hours}</b><span>hours a day on average</span></div></div>
       <div class="cal">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((x) => `<div class="dow">${x}</div>`).join('')}
         ${'<div class="blank"></div>'.repeat(lead)}${att.days.map(cell).join('')}</div></div>
-    ${team ? `<div class="panel"><h2>${u.role === 'hr' ? 'Everyone today' : 'Your team today'}</h2>
+    ${team ? `<div class="panel"><div class="panel-head"><h2>${u.role === 'hr' ? 'Everyone today' : 'Your team today'}</h2>
+      ${u.role === 'hr' ? `<a class="btn small" href="/api/export/attendance.csv?month=${att.month}" download>Download ${first.toLocaleDateString('en-IN', { month: 'long' })} attendance</a>` : ''}</div>
       ${team.length ? `<div class="scroll"><table><thead><tr><th>Name</th>${u.role === 'hr' ? '<th>Department</th>' : ''}<th>Status</th><th>In</th><th>Out</th></tr></thead><tbody>
       ${team.map((p) => `<tr><td><b>${esc(p.name)}</b><div class="sub">${esc(p.designation)}</div></td>${u.role === 'hr' ? `<td>${esc(p.department)}</td>` : ''}
         <td><span class="chip ${p.status}">${STATE[p.status]}</span></td><td>${p.clock_in ? fmtClock(p.clock_in) : ''}</td><td>${p.clock_out ? fmtClock(p.clock_out) : ''}</td></tr>`).join('')}
@@ -287,7 +315,8 @@ const VIEWS = {
     return `<div class="page-head"><div><h1>Approvals</h1><p class="sub">${hr
       ? 'You decide leave for team leads and for teams without an active lead. You can see every request.' : 'Leave requests from the people who report to you.'}</p></div></div>
     <div class="panel"><h2>Waiting for you</h2>${todo.length ? requestRows(todo, 'inbox') : '<p class="empty">Nothing is waiting for you. You are all caught up.</p>'}</div>
-    <div class="panel"><h2>${hr ? 'All other requests' : 'Earlier requests'}</h2>${requestRows(rest, 'inbox')}</div>`;
+    <div class="panel"><div class="panel-head"><h2>${hr ? 'All other requests' : 'Earlier requests'}</h2>
+      ${hr ? `<a class="btn small" href="/api/export/leave.csv?year=${S.me.today.slice(0, 4)}" download>Download ${S.me.today.slice(0, 4)} leave</a>` : ''}</div>${requestRows(rest, 'inbox')}</div>`;
   },
 
   async team() {
@@ -350,7 +379,9 @@ const VIEWS = {
     const kv = (o) => o ? Object.entries(o).map(([k, v]) => `${esc(k.replace(/_/g, ' '))}: ${esc(v === null ? 'none' : v)}`).join(', ') : '';
     const NAME = { 'employee.add': 'Added employee', 'employee.edit': 'Edited employee', 'employee.deactivate': 'Deactivated employee', 'employee.reactivate': 'Reactivated employee',
       'leave.apply': 'Asked for leave', 'leave.approve': 'Approved leave', 'leave.reject': 'Rejected leave', 'leave.cancel': 'Cancelled leave',
-      'password.change': 'Changed own password', 'password.reset': 'Reset a password', 'holiday.add': 'Added holiday', 'holiday.remove': 'Removed holiday' };
+      'password.change': 'Changed own password', 'password.reset': 'Reset a password', 'holiday.add': 'Added holiday', 'holiday.remove': 'Removed holiday', 'profile.update': 'Updated own details',
+      'access.change': 'Changed access', 'announcement.post': 'Posted announcement', 'announcement.remove': 'Removed announcement',
+      'export.leave': 'Downloaded leave export', 'export.attendance': 'Downloaded attendance export' };
     return `<div class="page-head"><div><h1>Audit log</h1><p class="sub">Who did what, and when. Entries cannot be edited or deleted by anyone.</p></div></div>
     <div class="panel"><div class="scroll"><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Before</th><th>After</th></tr></thead><tbody>
       ${log.map((a) => `<tr><td class="nowrap">${fmtT(a.at)}</td><td>${esc(a.actor_name === 'system' ? 'Setup' : a.actor_name)}</td>
@@ -360,18 +391,51 @@ const VIEWS = {
   },
 
   async profile() {
+    S.me = await api('/me');
     const u = S.me.user;
+    const f = (name, label, value, attrs = '') => `<div><label for="pf_${name}">${label}</label><input id="pf_${name}" name="${name}" value="${esc(value)}" ${attrs}></div>`;
     return `<div class="page-head"><div><h1>${esc(u.name)}</h1><p class="sub">${esc(u.designation)}, ${esc(u.department)}</p></div></div>
-    <div class="cols two"><div class="panel"><h2>Your details</h2><dl class="profile">
-      <dt>Employee code</dt><dd>${esc(u.emp_code)}</dd><dt>Reports to</dt><dd>${esc(u.manager || 'Leadership')}</dd>
-      <dt>Leave approved by</dt><dd>${esc(S.me.approver)}</dd><dt>Email</dt><dd>${esc(u.email)}</dd><dt>Phone</dt><dd>${esc(u.phone)}</dd>
+    <div class="panel"><h2>Your details</h2>
+      <p class="sub" style="margin:-6px 0 16px">Keep these up to date yourself. Only you and the People team can see them, except your birthday if you choose to share it.</p>
+      <form id="profileForm" class="fields">
+        ${f('phone', 'Phone', u.phone, 'maxlength="20" autocomplete="tel"')}
+        ${f('personal_email', 'Personal email', u.personal_email, 'type="email" maxlength="120"')}
+        ${f('date_of_birth', 'Date of birth', u.date_of_birth, `type="date" max="${S.me.today}"`)}
+        <div class="wide">${f('address', 'Home address', u.address, 'maxlength="200" autocomplete="street-address"')}</div>
+        ${f('emergency_name', 'Emergency contact name', u.emergency_name, 'maxlength="80"')}
+        ${f('emergency_phone', 'Emergency contact phone', u.emergency_phone, 'maxlength="20"')}
+        <div><label for="pf_bg">Blood group</label><select id="pf_bg" name="blood_group"><option value="">Not given</option>
+          ${S.me.blood_groups.map((g) => `<option ${g === u.blood_group ? 'selected' : ''}>${g}</option>`).join('')}</select></div>
+        <div class="wide row spread"><label class="check"><input type="checkbox" name="show_birthday" ${u.show_birthday ? 'checked' : ''}> Show my birthday to colleagues (day and month only)</label>
+          <button class="btn go" type="submit">Save details</button></div>
+      </form></div>
+    <div class="cols two"><div class="panel"><h2>Work details</h2><dl class="profile">
+      <dt>Employee code</dt><dd>${esc(u.emp_code)}</dd><dt>Work email</dt><dd>${esc(u.email)}</dd>
+      <dt>Reports to</dt><dd>${esc(u.manager || 'Leadership')}</dd><dt>Leave approved by</dt><dd>${esc(S.me.approver)}</dd>
+      <dt>Access</dt><dd>${ROLE[u.role]}${S.me.is_admin ? ', admin' : ''}</dd>
       <dt>Joined</dt><dd>${fmtD(u.date_joined)}</dd><dt>Salary a month</dt><dd>${inr(u.salary)}</dd></dl>
-      <p class="sub" style="margin-top:16px">Only you and the People team can see your salary. To correct a detail, ask the People team.</p></div>
+      <p class="sub" style="margin-top:16px">To correct a work detail, ask the People team.</p></div>
     <div class="panel"><h2>Change password</h2>${S.me.demo ? '<p class="empty">You are in a demo session. Sign in with your email and password to change it.</p>' : `
       <form id="pwForm" style="display:grid;gap:14px;max-width:340px">
         <div><label for="pw_c">Current password</label><input id="pw_c" name="current" type="password" autocomplete="current-password" required></div>
         <div><label for="pw_n">New password</label><input id="pw_n" name="next" type="password" autocomplete="new-password" minlength="${S.me.min_password}" required></div>
         <div><button class="btn go" type="submit">Save password</button></div></form>`}</div></div>`;
+  },
+
+  async access() {
+    const list = await api('/access');
+    return `<div class="page-head"><div><h1>Access</h1><p class="sub">Choose what each person can do here. Only an admin can change this, and every change is logged.</p></div></div>
+    <div class="panel prose"><ul>
+      <li><b>Team member</b> sees their own leave, attendance and details, and the people directory.</li>
+      <li><b>Team lead</b> also approves leave and sees attendance for the people who report to them.</li>
+      <li><b>People team</b> also manages employee records, holidays, announcements and exports, and sees the audit log.</li>
+      <li><b>Admin</b> is an extra right on top of any of these: deciding everyone's access.</li></ul></div>
+    <div class="panel"><div class="scroll"><table><thead><tr><th>Name</th><th>Team</th><th>Access</th><th>Admin</th></tr></thead><tbody>
+      ${list.map((p) => `<tr><td class="name"><b>${esc(p.name)}</b><div class="sub">${esc(p.designation)}</div></td><td>${esc(p.department)}</td>
+        <td><select class="accessRole" data-id="${p.id}" aria-label="Access for ${esc(p.name)}" style="max-width:190px">
+          ${Object.entries(ROLE).map(([k, l]) => `<option value="${k}" ${k === p.role ? 'selected' : ''}>${l}</option>`).join('')}</select></td>
+        <td><label class="check"><input type="checkbox" class="accessAdmin" data-id="${p.id}" ${p.is_admin ? 'checked' : ''}> Can manage access</label></td></tr>`).join('')}
+      </tbody></table></div></div>`;
   },
 
   async policy() {
@@ -391,6 +455,7 @@ const VIEWS = {
     <div class="panel prose"><h2>Privacy and records</h2><ul>
       <li>You see your own leave, attendance and salary. Team leads see leave and attendance for their own team, never salaries.</li>
       <li>Colleagues in your department can see that you are away, not the type of leave or the reason.</li>
+      <li>Your birthday shows to colleagues as day and month only, and only if you leave that switched on in your profile.</li>
       <li>Every change to a record or a leave request is logged with who made it and when. The log cannot be edited.</li></ul></div>`;
   },
 };
@@ -407,7 +472,7 @@ function empDialog(e) {
       <div><label>Phone<input name="phone" value="${esc(v.phone)}"></label></div>
       <div><label>Job title<input name="designation" value="${esc(v.designation)}"></label></div>
       <div><label>Team<select name="department_id" required>${S.depts.map((x) => `<option value="${x.id}" ${x.id === v.department_id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label></div>
-      <div><label>Access<select name="role">${Object.entries(ROLE).map(([k, l]) => `<option value="${k}" ${k === v.role ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+      <div><label>Access${S.me.is_admin ? '' : ' (set by an admin)'}<select name="role" ${S.me.is_admin ? '' : 'disabled'}>${Object.entries(ROLE).map(([k, l]) => `<option value="${k}" ${k === v.role ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
       <div><label>Reports to<select name="manager_id"><option value="">Leadership (People team approves leave)</option>${mgrs.map((x) => `<option value="${x.id}" ${x.id === v.manager_id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label></div>
       <div><label>Salary a month, in rupees<input name="salary" type="number" min="0" step="1" value="${esc(v.salary)}" required></label></div>
       <div><label>Date of joining<input name="date_joined" type="date" value="${esc(v.date_joined)}" required></label></div>
@@ -472,6 +537,16 @@ document.addEventListener('click', guard(async (ev) => {
   if (a === 'emp-on') { await api(`/employees/${id}/reactivate`, 'POST'); toast('Reactivated.', 'ok'); return go('employees'); }
   if (a === 'emp-reset') return confirmDialog(`Reset the password for ${b.dataset.who}?`, 'They will be signed out and need the new temporary password to get back in.', 'Reset password',
     async () => { const r = await api(`/employees/${id}/reset-password`, 'POST'); secretDialog(r.name, r.email, r.temp_password); });
+  if (a === 'ann-new') {
+    const d = $('#dlg');
+    d.innerHTML = `<h2>Post an announcement</h2><form id="annForm" style="display:grid;gap:14px">
+      <div><label for="an_t">Title</label><input id="an_t" name="title" maxlength="100" required></div>
+      <div><label for="an_b">Message</label><textarea id="an_b" name="body" rows="5" maxlength="1500" required></textarea></div>
+      <div class="dlg-actions"><button type="button" class="btn quiet" data-act="dlg-close">Cancel</button><button class="btn go" type="submit">Post to everyone</button></div></form>`;
+    return d.showModal();
+  }
+  if (a === 'ann-del') return confirmDialog(`Remove "${b.dataset.name}"?`, 'People will no longer see this announcement on their home page.', 'Remove announcement',
+    async () => { await api('/announcements/' + id, 'DELETE'); toast('Announcement removed.', 'ok'); go('home'); });
   if (a === 'hol-del') return confirmDialog(`Remove ${b.dataset.name}?`, 'That day will count as a working day again for new leave requests.', 'Remove holiday',
     async () => { await api('/holidays/' + b.dataset.date, 'DELETE'); toast('Holiday removed.', 'ok'); go('holidays'); });
 }));
@@ -489,15 +564,30 @@ document.addEventListener('submit', guard(async (ev) => {
     await api(`/leave/${f.dataset.id}/decide`, 'POST', { decision: f.dataset.d, comment: data.comment });
     $('#dlg').close(); toast(f.dataset.d === 'approve' ? 'Leave approved. Balance updated.' : 'Leave rejected.', 'ok'); return go('approvals');
   }
+  if (f.id === 'profileForm') {
+    data.show_birthday = f.elements.show_birthday.checked;
+    await api('/me/profile', 'PATCH', data); toast('Details saved.', 'ok'); return go('profile');
+  }
+  if (f.id === 'annForm') { await api('/announcements', 'POST', data); $('#dlg').close(); toast('Announcement posted.', 'ok'); return go('home'); }
   if (f.id === 'holForm') { await api('/holidays', 'POST', data); toast('Holiday added.', 'ok'); return go('holidays'); }
   if (f.id === 'empForm') {
     data.salary = Number(data.salary); data.department_id = Number(data.department_id);
+    if (!data.role) data.role = f.dataset.id ? S.employees.find((e) => e.id === Number(f.dataset.id)).role : 'employee';
     data.manager_id = data.manager_id ? Number(data.manager_id) : null;
     if (f.dataset.id) { await api(`/employees/${f.dataset.id}`, 'PATCH', data); $('#dlg').close(); toast('Changes saved.', 'ok'); return go('employees'); }
     const r = await api('/employees', 'POST', data);
     await go('employees'); return secretDialog(r.name, r.email, r.temp_password);
   }
 }));
+
+document.addEventListener('change', async (ev) => {
+  const el = ev.target, isRole = el.classList.contains('accessRole'), isAdmin = el.classList.contains('accessAdmin');
+  if (!isRole && !isAdmin) return;
+  try {
+    await api('/access/' + el.dataset.id, 'POST', isRole ? { role: el.value } : { is_admin: el.checked });
+    toast('Access updated.', 'ok'); S.me = await api('/me'); render();
+  } catch (e) { toast(e.message, 'err'); go('access'); }
+});
 
 document.addEventListener('input', (ev) => {
   if (ev.target.id !== 'peopleSearch') return;
